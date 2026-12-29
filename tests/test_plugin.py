@@ -458,21 +458,26 @@ def test_every_matching_rule_is_counted_not_just_the_first():
 
 
 def test_console_input_is_not_counted_as_a_hidden_server_log_line():
-    """SLF-A-04：控制台输入不该混进「已隐去多少行**服务端日志**」。
+    """SLF-A-04：控制台输入不该混进「已隐去多少行**服务端日志**」或规则命中数。
 
     MCDR 的 ``echo_to_console`` 只对服务端输出生效（``info_reactor_manager.put_info``
-    里那个 ``if info.is_from_server``），所以管理员敲的一行并没有被「隐去」，
-    把它算进去就是多报。各规则的命中数照旧记（它确实命中了）。
+    里那个 ``if info.is_from_server``），所以管理员敲的一行并没有被「隐去」；
+    既不能算进 ``total``，也不能增加 ``rule.count`` 或打印 ``rule.hidden`` 日志，
+    否则敲 ``!!lf test`` 就会污染统计与零命中计数。
     """
-    f = make_filter(["stop"])
+    logger = RecordingLogger()
+    f = slf.ServerLogFilter([slf.Rule("stop")], logger, True)
     typed = FakeInfo("stop", is_from_console=True)
     f.filter_server_info(typed)
 
-    assert f.rules[0].count == 1, "规则命中数照旧"
+    assert f.rules[0].count == 0, "控制台输入不计入规则命中数"
     assert f.total == 0, "控制台输入不算已隐去的服务端日志行"
+    assert logger.infos == [], "控制台输入不触发 rule.hidden 日志"
 
     f.filter_server_info(FakeInfo("stop"))
+    assert f.rules[0].count == 1, "同一条规则处理服务端输出时才计入命中数"
     assert f.total == 1, "同一条规则处理服务端输出时才计入行数"
+    assert len(logger.infos) == 1
 
 
 def test_a_rule_that_really_does_not_match_still_stays_at_zero():
@@ -883,7 +888,6 @@ def test_packager_ships_exactly_the_allowlist(tmp_path):
     _, names = _build_package(tmp_path)
 
     assert sorted(names) == [
-        "CHANGELOG.md",
         "LICENSE",
         "mcdreforged.plugin.json",
         "server_log_filter/__init__.py",
@@ -893,6 +897,7 @@ def test_packager_ships_exactly_the_allowlist(tmp_path):
     ], names
 
     for excluded in (
+        "CHANGELOG.md",
         "README.md",
         "README_en.md",
         # the translator guide: a README by another name, so it stays out too
@@ -1550,7 +1555,7 @@ def test_on_load_honours_the_timeout_setting():
 
     slf._probe_pattern = spy
     try:
-        start_plugin(config={"patterns": [LIVE], "pattern_probe_timeout_ms": 7})
+        start_plugin(config={"patterns": [r"Player \w+ standing on air"], "pattern_probe_timeout_ms": 7})
     finally:
         slf._probe_pattern = original
 
@@ -1580,11 +1585,15 @@ def test_a_nonsense_probe_budget_does_not_reject_every_rule():
 
         slf._probe_pattern = spy
         try:
-            rules = slf._build_rules(server, [LIVE], probe_budget_ms=budget)
+            rules = slf._build_rules(
+                server, [r"Player \w+ standing on air"], probe_budget_ms=budget
+            )
         finally:
             slf._probe_pattern = original
 
-        assert [r.pattern for r in rules] == [LIVE], "rule lost at budget={}".format(budget)
+        assert [r.pattern for r in rules] == [r"Player \w+ standing on air"], (
+            "rule lost at budget={}".format(budget)
+        )
         assert server.logger.errors == [], server.logger.errors
         assert seen and min(seen) >= slf.MIN_PROBE_BUDGET_MS, (
             "预算没有被夹到下限，探测拿到的是 {}".format(seen)
@@ -2156,8 +2165,8 @@ def only_these_catalogues(monkeypatch, files):
     monkeypatch.setattr(
         i18n,
         "_list_lang_files",
-        # accepts the optional diagnostics bucket the real function grew in SLF-06
-        lambda notes=None: sorted("{}.json".format(k) for k in files),
+        # accepts the optional diagnostics bucket & error callback
+        lambda notes=None, on_error=None: sorted("{}.json".format(k) for k in files),
     )
     i18n.clear_cache()
 
@@ -3321,12 +3330,12 @@ def test_a_huge_probe_budget_is_clamped_with_a_warning():
     slf._probe_pattern = spy
     try:
         rules = slf._build_rules(
-            server, [LIVE], probe_budget_ms=10 ** 9
+            server, [r"Player \w+ standing on air"], probe_budget_ms=10 ** 9
         )
     finally:
         slf._probe_pattern = original
 
-    assert [r.pattern for r in rules] == [LIVE]
+    assert [r.pattern for r in rules] == [r"Player \w+ standing on air"]
     assert seen == [slf.MAX_PROBE_BUDGET_MS], seen
     assert any("pattern_probe_timeout_ms" in m for m in server.logger.warnings)
 
@@ -3343,7 +3352,7 @@ def test_a_tiny_probe_budget_is_still_floored():
 
     slf._probe_pattern = spy
     try:
-        slf._build_rules(server, [LIVE], probe_budget_ms=0)
+        slf._build_rules(server, [r"Player \w+ standing on air"], probe_budget_ms=0)
     finally:
         slf._probe_pattern = original
 
@@ -3466,29 +3475,29 @@ def test_the_status_screen_explains_the_counting_rule():
 
 
 def test_the_status_screen_get_counts_through_the_lock():
-    """SLF-10：读取处统一走 ``counted_hits()``，不再裸读 ``rule.count``。
+    """SLF-10：读取处统一走 ``snapshot()``，不再裸读 ``rule.count``。
 
     裸读在 CPython 下不会真的坏，但它让"哪些统计加锁、哪些不加"无法从代码判断。
-    这里钉住读口径只有一条路：状态页的数字来自 ``counted_hits`` 的快照。
+    这里钉住读口径只有一条路：状态页的规则、命中数与总行数来自 ``snapshot`` 的原子快照。
     """
     server = start_plugin(config={"patterns": [LIVE]})
     slf._log_filter.filter_server_info(FakeInfo(SHADOW_LINE))
     del server
 
     calls = []
-    original = slf.ServerLogFilter.counted_hits
+    original = slf.ServerLogFilter.snapshot
 
-    def spy(self, rules=None):
-        calls.append(rules)
-        return original(self, rules)
+    def spy(self):
+        calls.append(True)
+        return original(self)
 
-    slf.ServerLogFilter.counted_hits = spy
+    slf.ServerLogFilter.snapshot = spy
     try:
         slf._show_status(FakeSource())
     finally:
-        slf.ServerLogFilter.counted_hits = original
+        slf.ServerLogFilter.snapshot = original
 
-    assert len(calls) == 1, "状态页必须通过 counted_hits 读命中数"
+    assert len(calls) == 1, "状态页必须通过 snapshot 原子读出规则与命中数"
 
 
 def test_counted_hits_matches_the_rules_it_was_given():
@@ -4545,6 +4554,187 @@ def test_the_listing_failure_is_recorded_even_without_a_plugin_context(monkeypat
 
     assert notes, "没有上下文时也必须留下诊断，而不是沉默"
     assert any("loader exploded" in note for note in notes.values()), notes
+
+
+# ---------------------------------------------------------------------------
+#  26. 审查修复与优化回归测试
+# ---------------------------------------------------------------------------
+
+
+def test_probe_short_tier_uses_full_budget_and_long_tier_uses_reduced_budget():
+    """增长档（n 与 2n）使用完整预算，长探测串使用缩小后的独立预算，且多字符填充长度归一。"""
+    for small, large in slf.GROWTH_PROBE_PAIRS:
+        assert len(small) <= slf.SHORT_PROBE_LENGTH, (small, len(small))
+        assert len(large) <= slf.SHORT_PROBE_LENGTH, (large, len(large))
+        assert slf._subject_budget_ms(small, 25) == 25
+        assert slf._subject_budget_ms(large, 25) == 25
+    for subject in slf.LONG_PROBE_SUBJECTS:
+        assert len(subject) > slf.SHORT_PROBE_LENGTH
+        assert slf._subject_budget_ms(subject, 25) == 12.5
+
+
+def test_probe_aborts_growth_pair_immediately_when_small_subject_exceeds_budget(monkeypatch):
+    """n 探测串已经超过预算时立刻止损，不得再跑 2n。"""
+    searched = []
+
+    class FakeRegex:
+        def search(self, subject):
+            searched.append(subject)
+            return None
+
+    # n 耗时 30 ms (> 25 ms 预算)
+    monkeypatch.setattr(slf, "time", _ScriptedClock([0.0, 0.030]))
+    verdict = slf._probe_pattern(FakeRegex(), 25)
+
+    assert verdict is not None
+    assert verdict[0] == slf.PROBE_DETAIL_KEYS[0]
+    assert verdict[2] == 25
+    assert len(searched) == 1, "n 已超时就不该继续跑 2n: {}".format(searched)
+
+
+def test_console_input_does_not_reset_zero_streak_or_increment_rule_count():
+    """在控制台敲 ``!!lf test`` 触发过滤时，不得增加 rule.count 或重置 zero_streak。"""
+    server = start_plugin(config={"patterns": [IDLE], "stale_rule_threshold": 2})
+    run_session(server)
+    assert slf._state.rules[IDLE].zero_streak == 1
+
+    slf.on_server_start(server)
+    slf.on_server_startup(server)
+    console_info = FakeInfo("!!lf test " + IDLE, is_from_console=True)
+    slf._log_filter.filter_server_info(console_info)
+    assert slf._log_filter.rules[0].count == 0
+    assert slf._log_filter.total == 0
+
+    slf.on_server_stop(server, 0)
+    assert slf._state.rules[IDLE].zero_streak == 2, "控制台输入不能重置零命中计数"
+
+
+def test_on_server_stop_reads_counts_and_total_through_the_filter_lock():
+    """停服结算与汇报必须通过过滤器锁原子读取规则命中数与总行数。"""
+    server = start_plugin(config={"patterns": [LIVE], "stale_rule_threshold": 2})
+    slf.on_server_start(server)
+    slf.on_server_startup(server)
+    real_rules = slf._log_filter.rules
+    reads = []
+
+    class ProbeRule:
+        pattern = LIVE
+        regex = real_rules[0].regex
+
+        @property
+        def count(self):
+            reads.append(slf._log_filter._lock.locked())
+            return 3
+
+    slf._log_filter._rules = (ProbeRule(),)
+    try:
+        slf.on_server_stop(server, 0)
+    finally:
+        slf._log_filter._rules = real_rules
+
+    assert reads, "停服结算应读取规则命中数"
+    assert all(reads), "停服结算读取命中数时未持有过滤器锁: {}".format(reads)
+    assert slf._state.rules[LIVE].hits_last_session == 3
+
+
+def test_failed_apply_config_leaves_module_globals_untouched(monkeypatch):
+    """重载在替换规则前失败时，旧的 _config 与规则统计列表必须保持原样。"""
+    server = start_plugin(config={"patterns": [LIVE, "."]})
+    old_config = slf._config
+    old_warned = list(slf._warned_patterns)
+    old_lang = slf._language
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("reload failed mid-way")
+
+    monkeypatch.setattr(slf._log_filter, "reload_rules", boom)
+    server.config_data = {"patterns": ["other"], "language": "en_us"}
+    with pytest.raises(RuntimeError, match="reload failed mid-way"):
+        slf._apply_config(server)
+
+    assert slf._config is old_config
+    assert slf._warned_patterns == old_warned
+    assert slf._language == old_lang
+
+
+def test_literal_fast_path_matches_regex_and_skips_probe():
+    """纯字面量规则跳过回溯探测、与 re.search 完全一致，且带标志的正则仍走正则路径。"""
+    seen = []
+    original = slf._probe_pattern
+
+    def spy(regex, budget_ms):
+        seen.append(regex.pattern)
+        return original(regex, budget_ms)
+
+    server = FakePluginServer()
+    slf._probe_pattern = spy
+    try:
+        rules = slf._build_rules(server, [LIVE, "玩家加入了游戏", r"Player \w+"])
+    finally:
+        slf._probe_pattern = original
+
+    assert seen == [r"Player \w+"], "纯字面量应跳过 _probe_pattern: {}".format(seen)
+
+    ci_rule = slf.Rule("hello", re.compile("hello", re.IGNORECASE))
+    f = slf.ServerLogFilter(rules + [ci_rule], RecordingLogger(), False)
+
+    samples = [
+        "Player Steve standing on air - force-sending blocks below",
+        "前缀\n玩家加入了游戏\n后缀",
+        "Player Alex joined",
+        "HELLO WORLD",
+        "completely unrelated line",
+        "",
+    ]
+    for sample in samples:
+        expected = [r for r in f.rules if r.regex.search(sample)]
+        assert f.matching_rules(sample) == expected, sample
+        assert f.match(sample) is (expected[0] if expected else None), sample
+        assert f.count_matches(sample) == expected, sample
+
+
+def test_packaged_artifact_strips_class_attribute_docstrings_and_minifies_json(tmp_path):
+    """打包产物不保留 ClassDef 属性 docstring，且 shipped JSON 均已压缩。"""
+    out, _ = _build_package(tmp_path)
+    with zipfile.ZipFile(out) as zf:
+        source = zf.read("server_log_filter/__init__.py").decode("utf-8")
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                for stmt in node.body:
+                    assert not (
+                        isinstance(stmt, ast.Expr)
+                        and isinstance(stmt.value, ast.Constant)
+                        and isinstance(stmt.value.value, str)
+                    ), "ClassDef {} 仍保留属性 docstring（第 {} 行）".format(
+                        node.name, stmt.lineno
+                    )
+        for name in (
+            "mcdreforged.plugin.json",
+            "server_log_filter/lang/en_us.json",
+            "server_log_filter/lang/zh_cn.json",
+        ):
+            raw = zf.read(name).decode("utf-8")
+            assert "\n" not in raw, "{} 应当被压缩为单行 JSON".format(name)
+            assert json.loads(raw)
+
+
+def test_raw_bool_option_accepts_single_quoted_keys():
+    """与 _raw_str_option 一致，损坏配置里的单引号键名也能被识别。"""
+    assert slf._raw_bool_option("{'announce_broken_config': false}", "announce_broken_config") is False
+    assert slf._raw_bool_option("{'announce_broken_config': true}", "announce_broken_config") is True
+
+
+def test_i18n_has_no_import_cycle_back_to_plugin():
+    """i18n.py 不得再反向 import server_log_filter。"""
+    tree = ast.parse((REPO / "server_log_filter" / "i18n.py").read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            assert node.level == 0 and node.module != "server_log_filter"
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith("server_log_filter")
+
 
 
 

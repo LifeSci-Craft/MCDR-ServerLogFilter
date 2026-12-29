@@ -35,11 +35,11 @@ them out cuts roughly half off the artifact. ``server_log_filter/lang/README.md`
 import ast
 import io
 import json
-import re
 import sys
 import tokenize
 import zipfile
 from pathlib import Path
+from typing import Optional
 
 SRC = Path(__file__).resolve().parent
 
@@ -50,17 +50,13 @@ SRC = Path(__file__).resolve().parent
 # "this timestamp carries no information".
 FIXED_ZIP_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
 
-#: Trimmed to its latest section on the way into the artifact (see ``packaged_changelog``).
-CHANGELOG_NAME = "CHANGELOG.md"
-
 # Root-level files that ship with the plugin.
 #
-# README.md / README_en.md are intentionally absent: MCDR never reads them, they
-# duplicate the release page, and together they were over half the artifact size.
+# README.md / README_en.md / CHANGELOG.md are intentionally absent: MCDR never reads them,
+# they duplicate the GitHub repository & release page, and omitting them shrinks the .mcdr.
 ROOT_FILES = {
     "mcdreforged.plugin.json",
     "LICENSE",
-    CHANGELOG_NAME,
 }
 
 # Code package: same name as the plugin id.
@@ -144,39 +140,54 @@ def _blank_comments(source: str) -> str:
     return "".join(lines)
 
 
-def _blank_docstrings(source: str) -> str:
-    """Same treatment for docstrings.
+def _is_str_expr(stmt: ast.stmt) -> bool:
+    return (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Constant)
+        and isinstance(stmt.value.value, str)
+    )
 
-    A body whose only statement was the docstring gets ``pass`` instead, otherwise the
-    result would not compile.
+
+def _blank_docstrings(source: str) -> str:
+    """Same treatment for docstrings, including PEP 224 attribute docstrings in classes.
+
+    A non-module body whose statements were all docstrings gets ``pass`` instead,
+    otherwise the result would not compile.
     """
     tree = ast.parse(source)
     lines = source.splitlines(keepends=True)
     for node in ast.walk(tree):
-        if not isinstance(
-            node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
-        ):
+        if isinstance(node, ast.ClassDef):
+            candidates = [stmt for stmt in node.body if _is_str_expr(stmt)]
+        elif isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef)):
+            candidates = (
+                [node.body[0]] if node.body and _is_str_expr(node.body[0]) else []
+            )
+        else:
             continue
-        body = node.body
-        if not body:
+        if not candidates:
             continue
-        first = body[0]
-        if not (
-            isinstance(first, ast.Expr)
-            and isinstance(first.value, ast.Constant)
-            and isinstance(first.value.value, str)
-        ):
-            continue
-        # ``def f(): "doc"`` puts the docstring on the header line; blanking that line
-        # would delete the definition. Leave such (rare) forms untouched.
+        # ``def f(): "doc"`` / ``class C: "doc"`` puts the docstring on the header line;
+        # blanking that line would delete the definition. Leave such (rare) forms untouched.
         header_line = getattr(node, "lineno", None)
-        if header_line is not None and first.lineno == header_line:
+        to_strip = [
+            stmt
+            for stmt in candidates
+            if (header_line is None or stmt.lineno != header_line)
+            and lines[stmt.lineno - 1][: stmt.col_offset].strip() == ""
+        ]
+        if not to_strip:
             continue
-        lines[first.lineno - 1] = (
-            " " * first.col_offset + "pass\n" if len(body) == 1 else "\n"
-        )
-        for index in range(first.lineno, first.end_lineno):
-            lines[index] = "\n"
+        need_pass = not isinstance(node, ast.Module) and len(to_strip) == len(node.body)
+        for pos, stmt in enumerate(to_strip):
+            first_idx = stmt.lineno - 1
+            newline = "\n" if lines[first_idx].endswith("\n") else ""
+            if need_pass and pos == 0:
+                lines[first_idx] = " " * stmt.col_offset + "pass" + newline
+            else:
+                lines[first_idx] = newline
+            for index in range(stmt.lineno, stmt.end_lineno):
+                lines[index] = "\n" if lines[index].endswith("\n") else ""
     return "".join(lines)
 
 
@@ -200,6 +211,12 @@ def packaged_source(path: Path) -> bytes:
     return stripped.encode("utf-8")
 
 
+def packaged_json(path: Path) -> bytes:
+    """Minify shipped JSON files while keeping repository JSON pretty-printed."""
+    parsed = json.loads(path.read_text(encoding="utf-8"))
+    return json.dumps(parsed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
 def packaged_bytes(path: Path) -> bytes:
     """The bytes to ship for one non-Python file, with line endings normalised.
 
@@ -212,38 +229,15 @@ def packaged_bytes(path: Path) -> bytes:
     return data
 
 
-#: ``## [1.4.1] - 2026-10-07`` or ``## v1.6.0`` — both spellings name the release.
-_CHANGELOG_HEADING = re.compile(r"^##\s+\[?v?([0-9][0-9A-Za-z.\-]*)\]?")
-
-
-def packaged_changelog(path: Path) -> bytes:
-    """The changelog as it ships: **only the latest release section**.
-
-    The artifact is supposed to carry one release's notes (older ones live on the release
-    page), and the repository file is allowed to keep history as soon as that promise is
-    enforced here rather than by hand. The guard makes an empty or unparsable changelog fail
-    the pack instead of shipping silently.
-    """
-    text = packaged_bytes(path).decode("utf-8")
-    lines = text.splitlines(keepends=True)
-    headings = [index for index, line in enumerate(lines) if _CHANGELOG_HEADING.match(line)]
-    if not headings:
-        raise SystemExit("{} carries no '## <version>' section".format(path.name))
-    if len(headings) > 1:
-        text = "".join(lines[: headings[1]])
-    if sum(1 for line in text.splitlines() if _CHANGELOG_HEADING.match(line)) != 1:
-        raise SystemExit("{} did not trim to a single release".format(path.name))
-    return text.encode("utf-8")
-
-
-def build(out_path: Path) -> Path:
-    files = collect()
+def build(out_path: Path, files: Optional[list] = None) -> Path:
+    if files is None:
+        files = collect()
     if not files:
         raise SystemExit("nothing to pack; is mcdreforged.plugin.json present?")
     mandatory = SRC / "mcdreforged.plugin.json"
     if mandatory not in files:
         raise SystemExit("mcdreforged.plugin.json must be in the package")
-    if not any(p.parent == SRC / PACKAGE_NAME for p in files):
+    if not any(p.parent == SRC / PACKAGE_NAME and p.suffix == ".py" for p in files):
         raise SystemExit(f"{PACKAGE_NAME}/ contains no .py files")
     # Without a catalogue every message degrades to its raw key, and the artifact still
     # loads — so the failure would only be noticed by a user.
@@ -263,8 +257,8 @@ def build(out_path: Path) -> Path:
             # is trimmed to the release being shipped.
             if path.suffix == ".py":
                 data = packaged_source(path)
-            elif path.name == CHANGELOG_NAME:
-                data = packaged_changelog(path)
+            elif path.suffix == ".json":
+                data = packaged_json(path)
             else:
                 data = packaged_bytes(path)
             # Hand-built ZipInfo rather than zf.write(): mtime, permission bits and host
@@ -274,7 +268,7 @@ def build(out_path: Path) -> Path:
             info.compress_type = zipfile.ZIP_DEFLATED
             info.create_system = 3              # unix
             info.external_attr = 0o644 << 16    # regular file, rw-r--r--
-            zf.writestr(info, data)
+            zf.writestr(info, data, compresslevel=9)
     return out_path
 
 
@@ -284,9 +278,10 @@ def main() -> int:
     else:
         out_path = SRC / f"ServerLogFilter-v{plugin_version()}.mcdr"
 
-    build(out_path)
+    files = collect()
+    build(out_path, files=files)
     size_kib = out_path.stat().st_size / 1024
-    print(f"packed {len(collect())} files -> {out_path} ({size_kib:.1f} KiB)")
+    print(f"packed {len(files)} files -> {out_path} ({size_kib:.1f} KiB)")
     return 0
 
 

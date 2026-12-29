@@ -24,6 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from mcdreforged.api.types import InfoActionFlag  # noqa: E402
 from server_log_filter import DEFAULT_PATTERN, Rule, ServerLogFilter  # noqa: E402
 
 
@@ -53,12 +54,13 @@ LINES = [
 
 
 class _Info:
-    __slots__ = ("content", "raw_content", "action_flag")
+    __slots__ = ("content", "raw_content", "action_flag", "is_from_console")
 
     def __init__(self, content):
         self.content = content
         self.raw_content = content
-        self.action_flag = None
+        self.action_flag = InfoActionFlag.default()
+        self.is_from_console = False
 
 
 def make_rules(n):

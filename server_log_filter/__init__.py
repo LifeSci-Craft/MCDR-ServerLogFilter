@@ -24,7 +24,7 @@ import os
 import re
 import threading
 import time
-from typing import Dict, List, Optional, Pattern, Tuple
+from typing import Callable, Dict, List, NamedTuple, Optional, Pattern, Sequence, Tuple
 
 from mcdreforged.api.command import GreedyText, Literal
 from mcdreforged.api.rtext import RAction, RColor, RText, RTextList
@@ -158,6 +158,42 @@ class Rule:
         self.count = 0
 
 
+# 正则元字符集：不含这些字符的规则在默认 flags 下与 ``literal in content`` 完全等价，
+# 热路径可走 C 层子串查找，载入期也可跳过回溯探测（纯字面量不可能灾难性回溯）。
+_REGEX_META = re.compile(r"[.^$*+?{}\[\]\\|()]")
+
+
+def _is_pure_literal(pattern: str) -> bool:
+    """不含任何正则元字符的纯字面量模式。"""
+    return _REGEX_META.search(pattern) is None
+
+
+def _build_matchers(
+    rules: Tuple[Rule, ...],
+) -> Tuple[
+    Tuple[Tuple[str, Rule], ...],
+    Tuple[Tuple[Callable[[str], object], Rule], ...],
+    Tuple[Tuple[bool, object, Rule], ...],
+]:
+    """把规则预拆成纯字面量与已绑定 ``search`` 的正则两路，并保留按顺序的合并视图。"""
+    literals: List[Tuple[str, Rule]] = []
+    regexes: List[Tuple[Callable[[str], object], Rule]] = []
+    ordered: List[Tuple[bool, object, Rule]] = []
+    for rule in rules:
+        if (
+            _is_pure_literal(rule.pattern)
+            and rule.regex.pattern == rule.pattern
+            and (rule.regex.flags & ~re.UNICODE) == 0
+        ):
+            literals.append((rule.pattern, rule))
+            ordered.append((True, rule.pattern, rule))
+        else:
+            search = rule.regex.search
+            regexes.append((search, rule))
+            ordered.append((False, search, rule))
+    return tuple(literals), tuple(regexes), tuple(ordered)
+
+
 def _carry_counts(rules, previous: Dict[str, int]) -> int:
     """把上一份计数按 ``pattern`` 搬到新规则对象上，返回接续到的总数。
 
@@ -209,9 +245,10 @@ def _matching_body(source) -> Optional[str]:
     解析（认不出就退回 basic handler，正文就是整行），这里必须与它一致。
     """
     if isinstance(source, str):
-        if not _LOG_LINE_PREFIX.match(source):
+        prefix = _LOG_LINE_PREFIX.match(source)
+        if prefix is None:
             return source
-        body = _LOG_LINE_PREFIX.sub("", source, count=1)
+        body = source[prefix.end():]
         player = _PLAYER_CHAT_PREFIX.match(body)
         if player is not None and _PLAYER_NAME.fullmatch(player.group("name")):
             body = body[player.end():]
@@ -248,6 +285,7 @@ class ServerLogFilter(InfoFilter):
     def __init__(self, rules: List[Rule], logger, log_matched_lines: bool):
         # tuple：迭代略快，整体赋值天然原子（重载时不会看到半新半旧的规则）
         self._rules: Tuple[Rule, ...] = tuple(rules)
+        self._matchers = _build_matchers(self._rules)
         self._logger = logger
         self._log_matched_lines = log_matched_lines
         # 计数在主线程写、命令线程读，需要锁；只在命中路径上取，不影响逐行开销
@@ -267,6 +305,12 @@ class ServerLogFilter(InfoFilter):
     def total(self) -> int:
         with self._lock:
             return self._total
+
+    def snapshot(self) -> Tuple[Tuple[Rule, ...], List[int], int]:
+        """持锁原子读取 ``(rules, counts, total)`` 快照。"""
+        with self._lock:
+            rules = self._rules
+            return rules, [rule.count for rule in rules], self._total
 
     def counted_hits(self, rules: Optional[List[Rule]] = None) -> List[int]:
         """持锁读出一份命中数快照，与 ``rules`` 一一对应。
@@ -289,8 +333,10 @@ class ServerLogFilter(InfoFilter):
         """
         if previous is None:
             return 0
-        previous_total = previous.total
-        previous_counts = {rule.pattern: rule.count for rule in previous.rules if rule.count}
+        prev_rules, prev_hits, previous_total = previous.snapshot()
+        previous_counts = {
+            rule.pattern: hits for rule, hits in zip(prev_rules, prev_hits) if hits
+        }
         with self._lock:
             self._total = previous_total
             return _carry_counts(self._rules, previous_counts)
@@ -305,9 +351,12 @@ class ServerLogFilter(InfoFilter):
         ``_total`` 是行数而不是各规则计数之和（SLF-A-04），所以它**不按被删掉的规则
         重算**：那些行确实已经被隐去了，删规则不该改写「本次已隐去多少行」。
         """
+        new_rules = tuple(rules)
+        new_matchers = _build_matchers(new_rules)
         with self._lock:
             previous = {rule.pattern: rule.count for rule in self._rules if rule.count}
-            self._rules = tuple(rules)
+            self._rules = new_rules
+            self._matchers = new_matchers
             self._log_matched_lines = log_matched_lines
             return _carry_counts(self._rules, previous)
 
@@ -330,16 +379,21 @@ class ServerLogFilter(InfoFilter):
         服务端输出生效（``info_reactor_manager.put_info``），把它算进「已隐去多少行
         服务端日志」会让状态页与关服汇报多报。
         """
-        hit: List[Rule] = []
-        for rule in self._rules:
-            if rule.regex.search(content):
-                hit.append(rule)
-        if hit:
-            with self._lock:
-                for rule in hit:
-                    rule.count += 1
-                if count_line:
-                    self._total += 1
+        _, _, ordered = self._matchers
+        hit: Optional[List[Rule]] = None
+        for is_literal, matcher, rule in ordered:
+            if (matcher in content) if is_literal else (matcher(content) is not None):
+                if hit is None:
+                    hit = [rule]
+                else:
+                    hit.append(rule)
+        if hit is None:
+            return []
+        with self._lock:
+            for rule in hit:
+                rule.count += 1
+            if count_line:
+                self._total += 1
         return hit
 
     def match(self, content: str) -> Optional[Rule]:
@@ -348,32 +402,71 @@ class ServerLogFilter(InfoFilter):
         只回答"哪一条最先命中"（约等于"是哪条规则把它隐去的"）；需要计数请用
         ``count_matches()``。
         """
-        for rule in self._rules:
-            if rule.regex.search(content):
+        _, _, ordered = self._matchers
+        for is_literal, matcher, rule in ordered:
+            if (matcher in content) if is_literal else (matcher(content) is not None):
                 return rule
         return None
 
     def matching_rules(self, content: str) -> List[Rule]:
         """**所有**命中的规则，且**不改动任何统计**。只给 `!!logfilter test` 用。"""
-        return [rule for rule in self._rules if rule.regex.search(content)]
+        _, _, ordered = self._matchers
+        return [
+            rule
+            for is_literal, matcher, rule in ordered
+            if ((matcher in content) if is_literal else (matcher(content) is not None))
+        ]
 
     def filter_server_info(self, info) -> None:
-        rules = self._rules
-        if not rules:
+        literals, regexes, _ = self._matchers
+        if not literals and not regexes:
             return
 
-        content = _matching_body(info)
+        content = info.content
         # 空串也是合法正文（``[12:00:00] [Server thread/INFO]: `` 这种行 MCDR 给出的
         # content 就是空串）：旧写法 ``if not content`` 会把 ``^$`` 这类规则永久挡在
         # 门外，而插件一边为它发 catch-all 告警、``!!lf test`` 一边回答「会被隐去」
         # ——三处说法互相矛盾（SLF-A-07）。只有真的拿不到正文才早退。
         if content is None:
+            content = getattr(info, "raw_content", None)
+            if content is None:
+                return
+
+        first_hit: Optional[Rule] = None
+        more_hits: Optional[List[Rule]] = None
+        for literal, rule in literals:
+            if literal in content:
+                if first_hit is None:
+                    first_hit = rule
+                elif more_hits is None:
+                    more_hits = [first_hit, rule]
+                else:
+                    more_hits.append(rule)
+        for search, rule in regexes:
+            if search(content) is not None:
+                if first_hit is None:
+                    first_hit = rule
+                elif more_hits is None:
+                    more_hits = [first_hit, rule]
+                else:
+                    more_hits.append(rule)
+        if first_hit is None:
             return
 
-        # 控制台输入不算「已隐去的服务端日志行」（SLF-A-04）：echo_to_console 只对
-        # 服务端输出生效。
-        if not self.count_matches(content, count_line=not info.is_from_console):
+        # 控制台输入不算服务端日志（SLF-A-04）：不计入规则命中数与已隐去行数，也不打
+        # ``rule.hidden`` 日志，避免管理员敲 ``!!lf test`` 污染统计与零命中计数。
+        # 将 ``is_from_console`` 的属性访问推迟到真的命中之后，未命中行零开销。
+        if info.is_from_console:
+            info.action_flag &= self._hide_mask
             return
+
+        with self._lock:
+            if more_hits is None:
+                first_hit.count += 1
+            else:
+                for rule in more_hits:
+                    rule.count += 1
+            self._total += 1
 
         # **只清 echo_to_console 这一位**，不整体赋值（SLF-A-03）：MCDR 会按注册顺序
         # 跑遍所有 filter，别的插件可能刚设过 discarded() 或 cancel_send_to_server()，
@@ -406,7 +499,7 @@ class ServerLogFilter(InfoFilter):
 GROWTH_PROBE_LENGTHS = (12, 24)
 GROWTH_PROBE_ALPHABETS = ("a", "x", "0", "a ")
 GROWTH_PROBE_PAIRS = tuple(
-    tuple(fill * length + "!" for length in GROWTH_PROBE_LENGTHS)
+    tuple(fill * (length // len(fill)) + "!" for length in GROWTH_PROBE_LENGTHS)
     for fill in GROWTH_PROBE_ALPHABETS
 )
 
@@ -428,8 +521,9 @@ PROBE_SUBJECTS = tuple(
     subject for pair in GROWTH_PROBE_PAIRS for subject in pair
 ) + LONG_PROBE_SUBJECTS
 
-# 第一对增长档（n 与 2n）的长度，作为「短档 / 长档预算」的分界。
-SHORT_PROBE_LENGTH = GROWTH_PROBE_LENGTHS[0]
+# 增长档最大探测串长度（2n + "!"），作为「短档 / 长档预算」的分界：
+# 增长档（<= 25 字符）拿完整预算，长档（>= 57 字符）拿更小的独立预算。
+SHORT_PROBE_LENGTH = GROWTH_PROBE_LENGTHS[-1] + 1
 
 # 长探测串的**独立**预算：长档本身更贵，用同一个 25 ms 预算会把一条只是走得慢的
 # 正常规则也判成危险，所以长档只拿短档预算的一小部分。
@@ -504,24 +598,28 @@ def _probe_pattern(regex: Pattern, budget_ms: int) -> Optional[Tuple[str, float,
     """
     floor = PROBE_GROWTH_FLOOR_MS / 1000.0
     noise = PROBE_GROWTH_NOISE_MS / 1000.0
-    for pair in GROWTH_PROBE_PAIRS:
-        costs: List[float] = []
-        for subject in pair:
-            budget = _subject_budget_ms(subject, budget_ms) / 1000.0
-            start = time.perf_counter()
-            regex.search(subject)
-            costs.append(time.perf_counter() - start)
+    for small, large in GROWTH_PROBE_PAIRS:
+        small_budget = _subject_budget_ms(small, budget_ms) / 1000.0
+        start = time.perf_counter()
+        regex.search(small)
+        cost_small = time.perf_counter() - start
+        # n 本身就已经超预算时立刻止损，绝不继续跑 2n（指数级模式下 2n 可能慢成百上千倍）。
+        if cost_small > small_budget:
+            return (PROBE_DETAIL_KEYS[0], cost_small, int(small_budget * 1000))
+
+        large_budget = _subject_budget_ms(large, budget_ms) / 1000.0
+        start = time.perf_counter()
+        regex.search(large)
+        cost_large = time.perf_counter() - start
         # 比值先行：它是**机器无关**的证据，而且能在一个字母表上就把 n 与 2n 的
         # 差距看出来。两次测量都要离开噪声才比较——分母的门槛是 **20 µs** 而不是
         # 0.5 ms，否则「小规模还在微秒级、大规模已经是毫秒级」这类模式会被整条跳过
         # （见 ``PROBE_GROWTH_NOISE_MS``）。剩下两档都只是微秒级的普通规则仍会跳过。
-        if costs[-1] > floor and costs[0] > noise:
-            if costs[-1] / costs[0] > PROBE_GROWTH_RATIO:
-                return (PROBE_DETAIL_KEYS[1], costs[-1], int(budget_ms))
-        for subject, cost in zip(pair, costs):
-            budget = _subject_budget_ms(subject, budget_ms) / 1000.0
-            if cost > budget:
-                return (PROBE_DETAIL_KEYS[0], cost, int(budget * 1000))
+        if cost_large > floor and cost_small > noise:
+            if cost_large / cost_small > PROBE_GROWTH_RATIO:
+                return (PROBE_DETAIL_KEYS[1], cost_large, int(budget_ms))
+        if cost_large > large_budget:
+            return (PROBE_DETAIL_KEYS[0], cost_large, int(large_budget * 1000))
 
     for subject in LONG_PROBE_SUBJECTS:
         budget = _subject_budget_ms(subject, budget_ms) / 1000.0
@@ -576,15 +674,22 @@ def _hides_every_blank_line(regex) -> bool:
 
 
 
-def _build_rules(
+class _BuiltRules(NamedTuple):
+    """``_compile_rules`` 的结构化结果，避免探测期间就地改写模块级状态。"""
+
+    rules: List[Rule]
+    rejected: List[str]
+    warned: List[str]
+    duplicate: List[str]
+
+
+def _compile_rules(
     server: PluginServerInterface,
     patterns: List[str],
     validate: bool = True,
     probe_budget_ms: int = 25,
-) -> List[Rule]:
-    """编译规则；单条写错不影响其他规则，只在日志里报错或警告。"""
-    global _rejected_patterns, _warned_patterns, _duplicate_patterns
-
+) -> _BuiltRules:
+    """编译规则并返回结构化结果；单条写错不影响其他规则，只在日志里报错或警告。"""
     # 预算 <= 0 会把**每一条**规则都判成「太慢」→ 过滤静默失效、报错还指向「回溯风险」
     # 这个错误的方向。夹到 1 ms：真实规则在微秒级、危险模式在百毫秒级，两边都分得清。
     # 上限同理：探测在 on_load / !!lf reload 的调用线程上同步跑，写成一个巨大的值
@@ -604,9 +709,9 @@ def _build_rules(
         probe_budget_ms = clamped
 
     rules: List[Rule] = []
-    _rejected_patterns = []
-    _warned_patterns = []
-    _duplicate_patterns = []
+    rejected: List[str] = []
+    warned: List[str] = []
+    duplicate: List[str] = []
     seen = set()
     for raw in patterns:
         pattern = (raw or "").strip()
@@ -617,7 +722,7 @@ def _build_rules(
             # 以 pattern 为键——两条共享一份统计，第二条的 zero_streak 会一直涨，
             # 最后弹出一条假的「从没命中过」。留一条、说出来，别让它悄悄污染统计。
             server.logger.warning(_t("rule.duplicate", pattern=pattern))
-            _duplicate_patterns.append(pattern)
+            duplicate.append(pattern)
             continue
         seen.add(pattern)
         try:
@@ -629,32 +734,43 @@ def _build_rules(
             server.logger.warning(
                 _t("rule.compile_failed", pattern=pattern, error=error)
             )
-            _rejected_patterns.append(pattern)
+            rejected.append(pattern)
             continue
         if validate:
-            problem = _probe_pattern(regex, probe_budget_ms)
-            if problem is not None:
-                detail_key, detail_cost, detail_budget = problem
-                server.logger.error(
-                    _t(
-                        "rule.dangerous",
-                        pattern=pattern,
-                        detail=_t(
-                            detail_key,
-                            cost=detail_cost * 1000,
-                            budget=detail_budget,
-                        ),
+            if not _is_pure_literal(pattern):
+                problem = _probe_pattern(regex, probe_budget_ms)
+                if problem is not None:
+                    detail_key, detail_cost, detail_budget = problem
+                    server.logger.error(
+                        _t(
+                            "rule.dangerous",
+                            pattern=pattern,
+                            detail=_t(
+                                detail_key,
+                                cost=detail_cost * 1000,
+                                budget=detail_budget,
+                            ),
+                        )
                     )
-                )
-                _rejected_patterns.append(pattern)
-                continue
+                    rejected.append(pattern)
+                    continue
             if _matches_everything(regex) or _hides_every_blank_line(regex):
                 # 只警告、不丢弃：把管理员亲手写的规则偷偷扔掉是另一种意外，
                 # 而这条警告已经把问题说清楚了（它出现在控制台，不受本插件影响）。
                 server.logger.warning(_t("rule.catch_all", pattern=pattern))
-                _warned_patterns.append(pattern)
+                warned.append(pattern)
         rules.append(Rule(pattern, regex))
-    return rules
+    return _BuiltRules(rules, rejected, warned, duplicate)
+
+
+def _build_rules(
+    server: PluginServerInterface,
+    patterns: List[str],
+    validate: bool = True,
+    probe_budget_ms: int = 25,
+) -> List[Rule]:
+    """编译规则并返回规则列表，不改写模块级状态。"""
+    return _compile_rules(server, patterns, validate=validate, probe_budget_ms=probe_budget_ms).rules
 
 
 # --------------------------------------------------------------------------
@@ -725,6 +841,8 @@ def _note(key: str, key_name: str, **kwargs) -> bool:
 #   来自上一轮）。于是「``_state`` 的每一次访问都在锁里」成为一条能一眼判断的规则。
 _state_lock_guard = threading.Lock()
 _state_lock: Optional[threading.Lock] = None
+# 串行化 on_load / _apply_config，避免并发重载在探测期间交错改写模块全局。
+_reload_lock = threading.Lock()
 
 
 def _state_mutex() -> threading.Lock:
@@ -743,6 +861,11 @@ _session_reached_startup = False
 
 # 配置是否刚因写坏被重置过；是的话 patterns 是默认值而非用户配置，不能据此清理历史。
 _config_was_reset = False
+
+
+def _format_error(error: BaseException) -> str:
+    """将异常格式化为 ``TypeName: message``。"""
+    return i18n.format_error(error)
 
 
 def _t(key: str, **kwargs) -> str:
@@ -767,7 +890,7 @@ def _mcdr_language(server: PluginServerInterface) -> Optional[str]:
                 "language.detect_failed",
                 "get_mcdr_language",
                 api="get_mcdr_language",
-                error="{}: {}".format(type(error).__name__, error),
+                error=_format_error(error),
             )
         else:
             if isinstance(language, str) and language.strip():
@@ -782,7 +905,7 @@ def _mcdr_language(server: PluginServerInterface) -> Optional[str]:
                 "language.detect_failed",
                 "get_mcdr_config",
                 api="get_mcdr_config",
-                error="{}: {}".format(type(error).__name__, error),
+                error=_format_error(error),
             )
             return None
         if isinstance(config, dict):
@@ -805,6 +928,9 @@ def _resolve_language(server: PluginServerInterface, setting, warn: bool = True)
             setting,
             _mcdr_language(server),
             notes=notes,
+            on_error=lambda key, detail: _note(
+                "language.list_failed", key, api=key, error=detail
+            ),
         )
     finally:
         _notes.reset(token)
@@ -893,48 +1019,30 @@ def _load_config(server: PluginServerInterface) -> Config:
     global _config_was_reset, _language, _language_setting
 
     data = _read_bytes(os.path.join(server.get_data_folder(), CONFIG_FILE_NAME))
-    _config_was_reset = _quarantine_broken_config(server, CONFIG_FILE_NAME, data) is not None
+    was_reset = _quarantine_broken_config(server, CONFIG_FILE_NAME, data) is not None
     config = server.load_config_simple(target_class=Config)
 
     setting = config.language
-    if _config_was_reset:
+    if was_reset:
         # 配置刚被重置成默认值（language 也是默认的 auto），但用户当初明明写了自己的
         # 选择；那份选择只剩原文里有，读它才不至于「修配置过程中语言突然变了」。
         raw = _decode_utf8(data)
         if raw is not None:
             setting = _raw_str_option(raw, LANGUAGE_OPTION) or setting
+    _config_was_reset = was_reset
     _language_setting = setting
     _language = _resolve_language(server, setting)
     return config
-
-
-def _type_error_reason(parsed, say) -> Optional[str]:
-    """原文能解析成对象，但 ``Config.deserialize`` 吃不下它 —— 返回原因文案或 None。
-
-    **类型写坏**（合法 JSON、字段类型不符，例如 ``"stale_rule_threshold": "three"``）
-    只有到 ``Config.deserialize`` 才会暴露，而 MCDR 默认 ``failure_policy='regen'``
-    会直接用默认值覆盖原文件：用户写的 patterns 静默消失、不留 ``.old``、也没有那条
-    解释性提示（SLF-04）。这里先自己无副作用地试一次反序列化
-    （MCDR 的 Serializable 从不变更传入的 dict）。
-
-    与另外三种「写坏」共用 ``_quarantine_broken_config`` 的**同一次**备份与播报，
-    所以本函数只算原因，不碰文件。
-    """
-    try:
-        Config.deserialize(parsed)
-    except Exception as error:  # noqa: BLE001 - 类型/取值任何不符都走同一条路
-        return say("broken.bad_types", error="{}: {}".format(type(error).__name__, error))
-    return None
 
 
 def _raw_bool_option(raw: str, name: str) -> Optional[bool]:
     """从可能并不合法的配置原文里尽力读出一个布尔选项。
 
     只在配置已写坏时用（那一刻用户真正的设置只剩这份原文）；找不到返回 None，
-    调用方按默认开启处理。
+    调用方按默认开启处理。同时接受单引号键名，与 ``_raw_str_option`` 保持一致。
     """
     match = re.search(
-        r'"{}"\s*:\s*(true|false)\b'.format(re.escape(name)),
+        r"""['"]{}['"]\s*:\s*(true|false)\b""".format(re.escape(name)),
         raw,
         flags=re.IGNORECASE,
     )
@@ -960,18 +1068,35 @@ def _raw_str_option(raw: str, name: str) -> Optional[str]:
 
 
 
-def _quarantine_broken_config(
-    server: PluginServerInterface, file_name: str, data: Optional[bytes] = None
-) -> Optional[str]:
-    """配置解析失败时先把它挪到 ``<name>.old``，并把解析错误说明返回给上层。
+def _inspect_json_file(
+    raw: Optional[str], target_class
+) -> Optional[Callable[[Callable[..., str]], str]]:
+    """校验 UTF-8 / JSON 语法 / 顶层对象 / 字段类型；无误返回 None，否则返回格式化器。"""
+    if raw is None:
+        return lambda say: say("broken.not_utf8")
+    try:
+        parsed = json.loads(raw)
+    except ValueError as error:
+        return lambda say, _err=error: say("broken.json_error", error=_err)
+    if not isinstance(parsed, dict):
+        kind = type(parsed).__name__
+        return lambda say, _kind=kind: say("broken.not_an_object", kind=_kind)
+    try:
+        target_class.deserialize(parsed)
+    except Exception as error:  # noqa: BLE001 - 类型/取值任何不符都走同一条路
+        detail = _format_error(error)
+        return lambda say, _detail=detail: say("broken.bad_types", error=_detail)
+    return None
 
-    必须在交给 MCDR 之前自己看一遍：``load_config_simple`` 默认 ``failure_policy
-    ='regen'``，会直接用默认值覆盖原文件，用户写的规则就此消失。**四种「写坏」**都在
-    这里拦下——JSON 语法错误、顶层不是对象、**字段类型不符**（合法 JSON 但
-    ``Config.deserialize`` 吃不下，SLF-04）、以及**不是合法的 UTF-8**。备份永远执行，
-    ``announce_broken_config`` 只管说不说；开关与语言只能从原文里读（此刻没有解析好的
-    配置）。
-    """
+
+def _quarantine_broken_file(
+    server: PluginServerInterface,
+    file_name: str,
+    target_class,
+    data: Optional[bytes] = None,
+    resolve_say: Optional[Callable[[Optional[str]], Callable[..., str]]] = None,
+) -> Optional[Tuple[Optional[str], Callable[..., str], str, bool]]:
+    """共用的 JSON 检疫流程：校验 → 备份为 ``.old`` → 返回 ``(raw, say, reason, backed_up)``。"""
     path = os.path.join(server.get_data_folder(), file_name)
     if not os.path.isfile(path):
         return None
@@ -982,32 +1107,12 @@ def _quarantine_broken_config(
             return None  # 读不动（权限之类）就交给 MCDR 自己处理
 
     raw = _decode_utf8(data)
+    format_reason = _inspect_json_file(raw, target_class)
+    if format_reason is None:
+        return None
 
-    # 语言得先定：下面那句「哪里出错了」也要用它。此刻只能从原文里取，取不到就问
-    # MCDR（auto 的语义）。这里不发声，让紧接着的 _load_config 去发那唯一的警告。
-    setting = i18n.AUTO
-    if raw is not None:
-        setting = _raw_str_option(raw, LANGUAGE_OPTION) or i18n.AUTO
-    language = _resolve_language(server, setting, warn=False)
-
-    def say(key: str, **kwargs) -> str:
-        return i18n.translate(key, language, **kwargs)
-
-    if raw is None:
-        reason = say("broken.not_utf8")
-    else:
-        try:
-            parsed = json.loads(raw)
-        except ValueError as error:
-            reason = say("broken.json_error", error=error)
-        else:
-            if not isinstance(parsed, dict):
-                reason = say("broken.not_an_object", kind=type(parsed).__name__)
-            else:
-                reason = _type_error_reason(parsed, say)
-                if reason is None:
-                    return None          # 四种「写坏」都不成立，交给 MCDR
-
+    say = _t if resolve_say is None else resolve_say(raw)
+    reason = format_reason(say)
     backup = path + CONFIG_BACKUP_SUFFIX
     try:
         os.replace(path, backup)
@@ -1016,6 +1121,35 @@ def _quarantine_broken_config(
         server.logger.error(
             say("broken.backup_failed", file=file_name, error=error)
         )
+        return raw, say, reason, False
+    return raw, say, reason, True
+
+
+def _quarantine_broken_config(
+    server: PluginServerInterface, file_name: str, data: Optional[bytes] = None
+) -> Optional[str]:
+    """配置解析失败时先把它挪到 ``<name>.old``，并把解析错误说明返回给上层。
+
+    必须在交给 MCDR 之前自己看一遍：``load_config_simple`` 默认 ``failure_policy
+    ='regen'``，会直接用默认值覆盖原文件，用户写的规则就此消失。**四种「写坏」**都在
+    这里拦下——JSON 语法错误、顶层不是对象、**字段类型不符**（合法 JSON 但
+    ``Config.deserialize`` 吃不下，SLF-04）、以及**不是合法的 UTF-8**。备份永远执行，
+    ``announce_broken_config`` 只管说不说；开关与语言只能从原文里读（此刻没有解析好的
+    配置），且只在文件真的损坏时才解析语言。
+    """
+
+    def resolve_say(raw: Optional[str]) -> Callable[..., str]:
+        setting = i18n.AUTO
+        if raw is not None:
+            setting = _raw_str_option(raw, LANGUAGE_OPTION) or i18n.AUTO
+        language = _resolve_language(server, setting, warn=False)
+        return lambda key, **kwargs: i18n.translate(key, language, **kwargs)
+
+    result = _quarantine_broken_file(server, file_name, Config, data, resolve_say)
+    if result is None:
+        return None
+    raw, say, reason, backed_up = result
+    if not backed_up:
         return reason
 
     if _raw_bool_option(raw or "", BROKEN_CONFIG_NOTICE_OPTION) is False:
@@ -1026,7 +1160,7 @@ def _quarantine_broken_config(
 
 
 def _announce_broken_config(server, say, file_name: str, reason: str) -> None:
-    """配置「写坏 / 读不动」被备份后的那条解释性提示（两种检疫共用）。"""
+    """配置「写坏 / 读不动」被备份后的那条解释性提示。"""
     shown_path = "{}/{}".format(_CONFIG_FOLDER_DISPLAY, file_name)
     server.logger.error(
         "\n".join(
@@ -1054,51 +1188,19 @@ def _quarantine_broken_state(
     """``state.json`` 的检疫：写了但读不出来（语法 / 类型 / 编码坏）时备份 + 播报。
 
     以前只有 ``config.json`` 有这层保护，state.json 一旦损坏就走 MCDR 的 REGEN 静默重置，
-    命中历史与连续零命中计数无声消失、不留 ``.old``（SLF-08）。这里把它补上，并复用与
-    配置完全相同的一套 `.old` 约定；文案用同一个 ``broken.*`` 段落，因为管理员要的信息
-    是一样的（哪个文件、备份在哪、为什么）。返回原因文案，没问题则返回 None。
+    命中历史与连续零命中计数无声消失、不留 ``.old``（SLF-08）。这里复用与配置相同的
+    检疫流程和 ``.old`` 约定；返回原因文案，没问题则返回 None。
     """
-    path = os.path.join(server.get_data_folder(), state_file)
-    if not os.path.isfile(path):
+    result = _quarantine_broken_file(server, state_file, State)
+    if result is None:
         return None
-    data = _read_bytes(path)
-    if data is None:
-        return None
-
-    raw = _decode_utf8(data)
-    if raw is None:
-        reason = _t("broken.not_utf8")
-    else:
-        try:
-            parsed = json.loads(raw)
-        except ValueError as error:
-            reason = _t("broken.json_error", error=error)
-        else:
-            if not isinstance(parsed, dict):
-                reason = _t("broken.not_an_object", kind=type(parsed).__name__)
-            else:
-                try:
-                    State.deserialize(parsed)
-                except Exception as error:  # noqa: BLE001 - 同 _quarantine_unloadable_config
-                    reason = _t(
-                        "broken.bad_types",
-                        error="{}: {}".format(type(error).__name__, error),
-                    )
-                else:
-                    return None
-
-    backup = path + CONFIG_BACKUP_SUFFIX
-    try:
-        os.replace(path, backup)
-    except OSError as error:
-        server.logger.error(
-            _t("broken.backup_failed", file=state_file, error=error)
-        )
+    _, _, reason, backed_up = result
+    if not backed_up:
         return reason
 
     # state.json 里没有开关（它是插件自己写的文件），所以只有一条 warning。
     server.logger.warning(
-        _t("state.broken_backup", file=state_file, backup=state_file + CONFIG_BACKUP_SUFFIX)
+        _t("state.broken_backup", backup=state_file + CONFIG_BACKUP_SUFFIX)
         + "\n"
         + _t("broken.reason_line", reason=reason)
     )
@@ -1159,26 +1261,31 @@ def _announce_pruned(server: PluginServerInterface, removed: List[str]) -> None:
 
 
 def _update_state_after_session(
-    server: PluginServerInterface, state: State, rules: List[Rule], patterns: List[str]
+    server: PluginServerInterface,
+    state: State,
+    rules: Sequence[Rule],
+    patterns: List[str],
+    counts: Optional[Sequence[int]] = None,
 ) -> None:
     """一次开服周期结束时，把命中数写进历史并推进「连续零命中」计数。
 
     整个「读—改—写盘」在 ``_state_mutex()`` 里：本函数跑在 MCDR 主线程，而
     ``!!lf reload``（``_prune_state``）与 ``!!lf reset``（``_reset_streaks``）跑在
-    命令线程，没有互斥就会丢更新（SLF-08）。
+    命令线程，没有互斥就会丢更新（SLF-08）。``counts`` 为调用方持过滤器锁取出的快照。
     """
+    hits = counts if counts is not None else [rule.count for rule in rules]
     with _state_mutex():
         state.session_index += 1
         session_index = state.session_index
 
-        for rule in rules:
+        for rule, count in zip(rules, hits):
             entry = state.rules.get(rule.pattern)
             if entry is None:
                 entry = RuleState()
                 state.rules[rule.pattern] = entry
-            entry.hits_last_session = rule.count
-            entry.total_hits += rule.count
-            if rule.count > 0:
+            entry.hits_last_session = count
+            entry.total_hits += count
+            if count > 0:
                 entry.zero_streak = 0
                 entry.last_hit_session = session_index
             else:
@@ -1256,65 +1363,77 @@ def _emit_stale_warning(
 def on_load(server: PluginServerInterface, prev_module) -> None:
     global _config, _log_filter, _state, _server, _session_reached_startup
     global _language, _language_setting
+    global _rejected_patterns, _warned_patterns, _duplicate_patterns
 
-    _server = server
+    with _reload_lock:
+        _server = server
 
-    if InfoActionFlag is None:
-        # 还没有配置可读，语言只能问 MCDR 自己；然后放弃注册，避免每行都抛异常。
-        #
-        # 必须**显式**把三个状态变量置回 None：真实重载会构造新模块（本来就是 None），
-        # 但模块级全局在进程内是复用的，跨版本降级 / 二次 on_load 时它们可能还指着旧的
-        # 对象。若不清，on_server_startup 一进来就会 None.warn_about_stale_rules 或
-        # 拿旧过滤器算统计（SLF-03）。
-        _config = None
-        _log_filter = None
-        _state = None
-        _session_reached_startup = False
-        _language_setting = i18n.AUTO
-        _language = i18n.resolve(i18n.AUTO, _mcdr_language(server)).language
-        server.logger.error(_t("plugin.requires_mcdr", version=MIN_MCDR_VERSION))
-        return
+        if InfoActionFlag is None:
+            # 还没有配置可读，语言只能问 MCDR 自己；然后放弃注册，避免每行都抛异常。
+            #
+            # 必须**显式**把三个状态变量置回 None：真实重载会构造新模块（本来就是 None），
+            # 但模块级全局在进程内是复用的，跨版本降级 / 二次 on_load 时它们可能还指着旧的
+            # 对象。若不清，on_server_startup 一进来就会 None.warn_about_stale_rules 或
+            # 拿旧过滤器算统计（SLF-03）。
+            _config = None
+            _log_filter = None
+            _state = None
+            _rejected_patterns = []
+            _warned_patterns = []
+            _duplicate_patterns = []
+            _session_reached_startup = False
+            _language_setting = i18n.AUTO
+            _language = i18n.resolve(i18n.AUTO, _mcdr_language(server)).language
+            server.logger.error(_t("plugin.requires_mcdr", version=MIN_MCDR_VERSION))
+            return
 
-    _config = _load_config(server)
-    _state = _load_state(server)
-    rules = _build_rules(
-        server,
-        _config.patterns,
-        validate=_config.validate_patterns,
-        probe_budget_ms=_config.pattern_probe_timeout_ms,
-    )
-    _log_filter = ServerLogFilter(rules, server.logger, _config.log_matched_lines)
+        config = _load_config(server)
+        state = _load_state(server)
+        built = _compile_rules(
+            server,
+            config.patterns,
+            validate=config.validate_patterns,
+            probe_budget_ms=config.pattern_probe_timeout_ms,
+        )
+        log_filter = ServerLogFilter(built.rules, server.logger, config.log_matched_lines)
 
-    _announce_pruned(server, _prune_state(server, _state, _config.patterns))
+        _config = config
+        _state = state
+        _log_filter = log_filter
+        _rejected_patterns = built.rejected
+        _warned_patterns = built.warned
+        _duplicate_patterns = built.duplicate
 
-    carried = _log_filter.carry_over_from(getattr(prev_module, "_log_filter", None))
-    if carried:
-        server.logger.info(_t("reload.carried", count=carried))
+        _announce_pruned(server, _prune_state(server, _state, _config.patterns))
 
-    # 真实重载会构造全新模块，_session_reached_startup 会回到 False；若服务端正在
-    # 运行，这次重载就会把当前周期从统计里抹掉，所以要把它一并接续过来。
-    if getattr(prev_module, "_session_reached_startup", False):
-        _session_reached_startup = True
+        carried = _log_filter.carry_over_from(getattr(prev_module, "_log_filter", None))
+        if carried:
+            server.logger.info(_t("reload.carried", count=carried))
 
-    # 必须在 on_load 注册；卸载时 MCDR 会自动移除，无需反注册。
-    server.register_info_filter(_log_filter)
+        # 真实重载会构造全新模块，_session_reached_startup 会回到 False；若服务端正在
+        # 运行，这次重载就会把当前周期从统计里抹掉，所以要把它一并接续过来。
+        if getattr(prev_module, "_session_reached_startup", False):
+            _session_reached_startup = True
 
-    # 两种拼法都登记进 MCDR 的 !!help，用户不用猜哪个是「正式」写法。
-    for prefix in ROOT_LITERALS:
-        server.register_help_message(prefix, _t("help.logfilter"))
-    # 权限要求只挂在这里一处，覆盖下面所有分支（见 _admin_only）。
-    server.register_command(
-        Literal(ROOT_LITERALS)
-        .requires(_admin_only, _admin_denied_message)
-        .runs(_show_help)
-        .then(Literal("help").runs(_show_help))
-        .then(Literal("list").runs(_show_status))
-        .then(Literal("reload").runs(_reload))
-        .then(Literal("reset").runs(_reset_streaks))
-        .then(Literal("test").then(GreedyText("text").runs(_test_line)))
-    )
+        # 必须在 on_load 注册；卸载时 MCDR 会自动移除，无需反注册。
+        server.register_info_filter(_log_filter)
 
-    _log_summary(server, rules)
+        # 两种拼法都登记进 MCDR 的 !!help，用户不用猜哪个是「正式」写法。
+        for prefix in ROOT_LITERALS:
+            server.register_help_message(prefix, _t("help.logfilter"))
+        # 权限要求只挂在这里一处，覆盖下面所有分支（见 _admin_only）。
+        server.register_command(
+            Literal(ROOT_LITERALS)
+            .requires(_admin_only, _admin_denied_message)
+            .runs(_show_help)
+            .then(Literal("help").runs(_show_help))
+            .then(Literal("list").runs(_show_status))
+            .then(Literal("reload").runs(_reload))
+            .then(Literal("reset").runs(_reset_streaks))
+            .then(Literal("test").then(GreedyText("text").runs(_test_line)))
+        )
+
+        _log_summary(server, built.rules)
 
 
 def _apply_config(
@@ -1329,26 +1448,42 @@ def _apply_config(
     reload / 重启、排查一个并不存在的问题。所以这里自己兜住清理的异常，把原因原样
     交给调用方去回复，而不是让它穿出去变成「重载失败，规则保持原样」。
     """
-    global _config
-    _config = _load_config(server)
-    rules = _build_rules(
-        server,
-        _config.patterns,
-        validate=_config.validate_patterns,
-        probe_budget_ms=_config.pattern_probe_timeout_ms,
-    )
-    carried = _log_filter.reload_rules(rules, _config.log_matched_lines)
-    # 拿一份 patterns 的局部副本再交给清理：`_config` 是模块级对象，命令线程下一次
-    # 重载会整体替换它（SLF-12）。
-    configured = list(_config.patterns)
-    pruned: List[str] = []
-    prune_error: Optional[str] = None
-    try:
-        pruned = _prune_state(server, _state, configured)
-    except Exception as error:  # noqa: BLE001 - 规则已生效，清理失败只降级为说明
-        prune_error = "{}: {}".format(type(error).__name__, error)
-        server.logger.exception(_t("reload.prune_failed", error=prune_error))
-    return rules, pruned, carried, prune_error
+    global _config, _rejected_patterns, _warned_patterns, _duplicate_patterns
+    global _config_was_reset, _language, _language_setting
+
+    with _reload_lock:
+        prev_reset = _config_was_reset
+        prev_lang = _language
+        prev_setting = _language_setting
+        try:
+            config = _load_config(server)
+            built = _compile_rules(
+                server,
+                config.patterns,
+                validate=config.validate_patterns,
+                probe_budget_ms=config.pattern_probe_timeout_ms,
+            )
+            carried = _log_filter.reload_rules(built.rules, config.log_matched_lines)
+        except Exception:
+            _config_was_reset = prev_reset
+            _language = prev_lang
+            _language_setting = prev_setting
+            raise
+        _config = config
+        _rejected_patterns = built.rejected
+        _warned_patterns = built.warned
+        _duplicate_patterns = built.duplicate
+        # 拿一份 patterns 的局部副本再交给清理：`_config` 是模块级对象，命令线程下一次
+        # 重载会整体替换它（SLF-12）。
+        configured = list(config.patterns)
+        pruned: List[str] = []
+        prune_error: Optional[str] = None
+        try:
+            pruned = _prune_state(server, _state, configured)
+        except Exception as error:  # noqa: BLE001 - 规则已生效，清理失败只降级为说明
+            prune_error = _format_error(error)
+            server.logger.exception(_t("reload.prune_failed", error=prune_error))
+        return built.rules, pruned, carried, prune_error
 
 
 def on_server_start(server: PluginServerInterface) -> None:
@@ -1373,6 +1508,8 @@ def on_server_startup(server: PluginServerInterface) -> None:
     # 每次开服完成都抛一条 AttributeError。
     if (
         _config is None
+        or _log_filter is None
+        or _state is None
         or not _config.warn_about_stale_rules
         or _config.stale_rule_threshold <= 0
     ):
@@ -1381,10 +1518,9 @@ def on_server_startup(server: PluginServerInterface) -> None:
     # 规则元组与计数快照都取好再进 ``_state`` 的锁（SLF-A-01）：_collect_stale 的判据
     # 里有「本轮命中数」，而计数由 MCDR 主线程在 filter_server_info 里写，本函数却跑在
     # task executor 线程（plugin_manager.dispatch_event 的默认策略 always_new_task）——
-    # 裸读 rule.count 可能刚好读到写入前的那一刻。counted_hits() 走过滤器自己的锁，
-    # 与状态页是同一条口径。
-    rules = list(_log_filter.rules)
-    counts = _log_filter.counted_hits(rules)
+    # 裸读 rule.count 可能刚好读到写入前的那一刻。snapshot() 走过滤器自己的锁，
+    # 与状态页、停服结算保持同一条口径。
+    rules, counts, _ = _log_filter.snapshot()
     with _state_mutex():
         stale = _collect_stale(_state, rules, counts, _config.stale_rule_threshold)
     if stale:
@@ -1394,21 +1530,19 @@ def on_server_startup(server: PluginServerInterface) -> None:
 def on_server_stop(server: PluginServerInterface, server_return_code: int) -> None:
     global _session_reached_startup
 
-    if _config is None:
+    if _config is None or _log_filter is None or _state is None:
         return
 
+    rules, counts, total = _log_filter.snapshot()
     if _session_reached_startup:
         try:
-            # 规则与计数在各线程里写，所以先取一份快照再交给状态更新（SLF-08/SLF-10）。
-            rules = list(_log_filter.rules)
-            _update_state_after_session(server, _state, rules, _config.patterns)
+            _update_state_after_session(server, _state, rules, _config.patterns, counts)
         except Exception:  # noqa: BLE001 - 状态写盘失败不应影响服务端收尾
             server.logger.exception(_t("state.save_failed"))
     _session_reached_startup = False
 
     if not _config.report_on_server_stop:
         return
-    total = _log_filter.total
     if total:
         server.logger.info(_t("session.report", total=total))
 
@@ -1548,19 +1682,17 @@ def _show_help(source) -> None:
 
 
 def _show_status(source) -> None:
-    if _log_filter is None:
+    if _log_filter is None or _config is None or _state is None:
         source.reply(RText(_t("cmd.not_initialised"), RColor.red))
         return
 
     # 一切都在**局部快照**上操作：规则元组与三个模块级列表都会被命令线程的
     # `!!lf reload` 整体替换，直接边遍历边读会让一次 list/reload 交错显示上一版计数
-    # （SLF-12）。命中数则统一经 `counted_hits()` 持锁读（SLF-10）。
-    rules = tuple(_log_filter.rules)
-    counts = _log_filter.counted_hits(list(rules))
+    # （SLF-12）。命中数与总行数经 `snapshot()` 在同一把锁内原子读取（SLF-10）。
+    rules, counts, hidden_lines = _log_filter.snapshot()
     warned = list(_warned_patterns)
     rejected = list(_rejected_patterns)
     duplicate = list(_duplicate_patterns)
-    hidden_lines = _log_filter.total
     # ``_state`` 的**读侧也走 ``_state_mutex()``**（SLF-A-10）：写侧
     # （``_update_state_after_session`` / ``_prune_state`` / ``_reset_streaks``）都在
     # 这把锁里，免锁读会印出半新半旧的组合（某条规则的 streak 来自本轮、开服周期号
@@ -1674,7 +1806,7 @@ def _show_status(source) -> None:
 
 def _reload(source) -> None:
     # 用插件自己的 _server，不能用 source.get_server()：后者没有 load_config_simple()
-    if _server is None:
+    if _server is None or _log_filter is None or _state is None:
         source.reply(RText(_t("cmd.not_initialised_reload"), RColor.red))
         return
     # 重载路径会读配置、编译正则、写 state，任一步都可能抛（配置文件权限、正则爆炸、
@@ -1687,7 +1819,7 @@ def _reload(source) -> None:
     except Exception as error:  # noqa: BLE001 - 命令面必须给出可读回复
         # 详情拼进消息本身，而不是只靠 logger.exception 的 traceback：管理员在控制台
         # 也常常只看到命令回复那一行，异常类型与原因必须跟着它一起出现。
-        detail = "{}: {}".format(type(error).__name__, error)
+        detail = _format_error(error)
         _server.logger.exception(_t("reload.failed", error=detail))
         source.reply(RText(_t("reload.failed_reply", error=detail), RColor.red))
         return
@@ -1734,7 +1866,7 @@ def _reset_streaks(source) -> None:
         # 但没有落盘——重启或重载之后旧计数会原样回来，而管理员刚刚看到的是绿字
         # 「已重置」，于是判断「reset 不起作用」。这里明确说清哪一半成功、哪一半失败，
         # 并把异常原因一起给出来（控制台常常只看得到回复这一行）。
-        detail = "{}: {}".format(type(error).__name__, error)
+        detail = _format_error(error)
         source.reply(RText(_t("state.reset_save_failed_reply", error=detail), RColor.red))
         return
     source.reply(
