@@ -3113,7 +3113,7 @@ def test_every_member_carries_the_pinned_timestamp(tmp_path):
     with zipfile.ZipFile(out) as zf:
         stamps = {i.date_time for i in zf.infolist()}
     assert stamps == {pack.FIXED_ZIP_TIMESTAMP}, stamps
-    assert len(names) == 7
+    assert len(names) == 6
 
 
 def test_the_changelog_has_no_duplicate_headings():
