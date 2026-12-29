@@ -32,7 +32,6 @@ import ast
 import hashlib
 import io
 import json
-import re
 import sys
 import tempfile
 import tokenize
@@ -45,11 +44,12 @@ sys.path.insert(0, str(REPO))
 import pack  # noqa: E402
 
 #: Everything that may appear in the archive. Anything else is a bug in the packer.
-EXPECTED_ROOT_FILES = {"mcdreforged.plugin.json", "LICENSE", "CHANGELOG.md"}
+EXPECTED_ROOT_FILES = {"mcdreforged.plugin.json", "LICENSE"}
 
 #: Root-level entries that must never ship. MCDR rejects a packed plugin containing a
 #: root-level module, so these are not merely untidy — they break loading.
 FORBIDDEN_ROOTS = (
+    "CHANGELOG.md",
     "README.md",
     "README_en.md",
     "pack.py",
@@ -61,9 +61,6 @@ FORBIDDEN_ROOTS = (
     ".github/",
     "__pycache__/",
 )
-
-#: ``## [1.4.1] - 2026-10-07`` — the repository's changelog spelling.
-_VERSION_HEADING = re.compile(r"^##\s+\[?v?([0-9][0-9A-Za-z.\-]*)\]?")
 
 
 def sha256(path: Path) -> str:
@@ -165,30 +162,6 @@ def check_contents(archive_path: Path) -> None:
             print("  {:52} {:>7} B".format(name, archive.getinfo(name).file_size))
 
 
-def check_changelog(archive_path: Path) -> None:
-    """The shipped changelog carries exactly one release, and it is the one being shipped."""
-    with zipfile.ZipFile(archive_path) as archive:
-        if "CHANGELOG.md" not in archive.namelist():
-            raise AssertionError("CHANGELOG.md is not shipped")
-        text = archive.read("CHANGELOG.md").decode("utf-8")
-        headings = [line for line in text.splitlines() if _VERSION_HEADING.match(line)]
-        assert len(headings) == 1, (
-            "the shipped changelog carries {} release sections, not one: {}".format(
-                len(headings), headings[:4]
-            )
-        )
-        metadata = json.loads(archive.read("mcdreforged.plugin.json").decode("utf-8"))
-        version = metadata.get("version", "")
-        in_changelog = _VERSION_HEADING.match(headings[0]).group(1)
-        assert in_changelog == version, (
-            "the shipped changelog is {} but the plugin version is {}".format(
-                in_changelog, version
-            )
-        )
-        print("changelog       : {} only ({} B)".format(
-            headings[0].strip(), len(text.encode("utf-8"))))
-
-
 def check_stripped(archive_path: Path) -> None:
     """No comment and no docstring survives into the artifact."""
     with zipfile.ZipFile(archive_path) as archive:
@@ -207,15 +180,16 @@ def check_stripped(archive_path: Path) -> None:
                     node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
                 ) or not node.body:
                     continue
-                first = node.body[0]
-                if (
-                    isinstance(first, ast.Expr)
-                    and isinstance(first.value, ast.Constant)
-                    and isinstance(first.value.value, str)
-                ):
-                    raise AssertionError(
-                        "{} ships a docstring on line {}".format(name, first.lineno)
-                    )
+                stmts = node.body if isinstance(node, ast.ClassDef) else node.body[:1]
+                for stmt in stmts:
+                    if (
+                        isinstance(stmt, ast.Expr)
+                        and isinstance(stmt.value, ast.Constant)
+                        and isinstance(stmt.value.value, str)
+                    ):
+                        raise AssertionError(
+                            "{} ships a docstring on line {}".format(name, stmt.lineno)
+                        )
         print("stripped        : no comments, no docstrings")
 
 
@@ -259,7 +233,6 @@ def main() -> int:
         check_contents(path)
         check_stripped(path)
         check_loadable(path)
-        check_changelog(path)
     else:
         with tempfile.TemporaryDirectory(prefix="slf_artifact_") as folder:
             workdir = Path(folder)
@@ -268,7 +241,6 @@ def main() -> int:
             check_contents(path)
             check_stripped(path)
             check_loadable(path)
-            check_changelog(path)
 
     print()
     print("all artifact checks passed")

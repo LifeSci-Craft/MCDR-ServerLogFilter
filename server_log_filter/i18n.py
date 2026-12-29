@@ -24,7 +24,7 @@ import json
 import os
 import pkgutil
 import threading
-from typing import Any, Dict, List, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence
 
 
 #: Last resort for every fallback chain: the one language the docs assume is present.
@@ -69,6 +69,11 @@ class Choice(NamedTuple):
     note_args: Dict[str, Any]
 
 
+def format_error(error: BaseException) -> str:
+    """Format an exception concisely as ``TypeName: message``."""
+    return "{}: {}".format(type(error).__name__, error)
+
+
 def _filesystem_dir() -> str:
     """Where this file lives on disk — meaningless inside a packed plugin, see below."""
     return os.path.dirname(os.path.abspath(__file__))
@@ -95,54 +100,42 @@ def _resource_bytes(relative: str) -> Optional[bytes]:
         return None
 
 
-def _list_lang_files(notes: Optional[Dict[str, str]] = None) -> List[str]:
+def _list_lang_files(
+    notes: Optional[Dict[str, str]] = None,
+    on_error: Optional[Callable[[str, str], None]] = None,
+) -> List[str]:
     """File names in the package's ``lang`` folder, empty if it cannot be listed.
 
-    ``notes`` is an optional bucket the caller passes in so a failure of the *loader*
-    path is not swallowed without a trace: it used to be a bare ``except Exception:
-    pass``, which meant a broken loader silently degraded the plugin to raw message
-    keys with nothing in the log. The exception is still swallowed (this is a probe --
-    it must never take the plugin down) but it is now observable.
-
-    The bucket is filled through the plugin's ``_note`` helper (imported lazily to keep
-    this module free of an import cycle), so entries arrive already translated and
-    formatted and the caller only has to join them. When there is no active contextvar --
-    a debug script importing this module on its own -- ``_note`` writes nothing, so an
-    untranslated line goes into ``notes`` instead of the failure disappearing.
+    ``notes`` / ``on_error`` let a caller observe loader-path failures rather than
+    silently degrading to raw message keys. Passing an explicit ``on_error`` callback
+    keeps this module free of any import cycle back into ``server_log_filter``.
     """
 
     def record(key: str, error: BaseException) -> None:
-        if notes is None:
+        if notes is None and on_error is None:
             return
-        detail = "{}: {}".format(type(error).__name__, error)
-        # With an active contextvar (the plugin's own path) the entry goes through
-        # ``_note`` and comes out translated. Without one, ``_note`` merely drops it, so
-        # the untranslated form is written into the caller's bucket here. Deciding on
-        # ``_note``'s **return value** instead of on an exception is the fix for
-        # SLF-A-12: ``_note`` never raises, so the old ``except TypeError`` branch was
-        # unreachable and a standalone caller got silence.
-        try:
-            from . import _note
-        except ImportError:  # imported outside the plugin package
-            wrote = False
-        else:
-            wrote = _note("language.list_failed", key, api=key, error=detail)
-        if not wrote:
-            notes[key] = "{} failed (api={}, error={})".format(key, key, detail)
+        detail = format_error(error)
+        if on_error is not None:
+            on_error(key, detail)
+        elif notes is not None:
+            notes[key] = "{} failed ({})".format(key, detail)
 
     try:
         folder = importlib.resources.files(__package__).joinpath(LANG_DIR_NAME)
-        return sorted(entry.name for entry in folder.iterdir())
+        return [entry.name for entry in folder.iterdir()]
     except Exception as error:  # noqa: BLE001 - loader quirks fall back to the plain path
         record("importlib.resources", error)
     try:
-        return sorted(os.listdir(os.path.join(_filesystem_dir(), LANG_DIR_NAME)))
+        return os.listdir(os.path.join(_filesystem_dir(), LANG_DIR_NAME))
     except OSError as error:
         record("os.listdir", error)
         return []
 
 
-def available_languages(notes: Optional[Dict[str, str]] = None) -> List[str]:
+def available_languages(
+    notes: Optional[Dict[str, str]] = None,
+    on_error: Optional[Callable[[str, str], None]] = None,
+) -> List[str]:
     """Every shipped language code, sorted.
 
     Read from the package rather than hardcoded: dropping in a ``<code>.json`` is enough
@@ -150,7 +143,7 @@ def available_languages(notes: Optional[Dict[str, str]] = None) -> List[str]:
     """
     codes = sorted(
         os.path.splitext(name)[0]
-        for name in _list_lang_files(notes)
+        for name in _list_lang_files(notes, on_error=on_error)
         if name.endswith(".json")
     )
     return codes or [FALLBACK_LANGUAGE]
@@ -184,7 +177,8 @@ def relative_catalog_path(language: str) -> str:
 
 def get_catalog(language: str) -> Catalog:
     """Load ``<language>.json`` (cached). Never raises: failure gives an empty catalog."""
-    cached = _CATALOGS.get(language)
+    with _CATALOGS_LOCK:
+        cached = _CATALOGS.get(language)
     if cached is not None:
         return cached
 
@@ -195,7 +189,7 @@ def get_catalog(language: str) -> Catalog:
         try:
             parsed = json.loads(data.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as error:
-            catalog = Catalog({}, "{}: {}".format(type(error).__name__, error))
+            catalog = Catalog({}, format_error(error))
         else:
             if isinstance(parsed, dict):
                 # Non-string values would break formatting later; drop them here so the
@@ -220,19 +214,7 @@ def clear_cache() -> None:
 
 def translate(key: str, language: str = FALLBACK_LANGUAGE, **kwargs: Any) -> str:
     """``key`` in ``language`` → the default language → the key itself."""
-    template = _find_template(key, language)
-    if template is None:
-        return key
-    if not kwargs:
-        return template
-    try:
-        return template.format(**kwargs)
-    except (KeyError, IndexError, ValueError, AttributeError, TypeError):
-        # A translation that lost or misspelled a placeholder is a bug in that file, not
-        # a reason to fail the caller: show it as written so the mistake is visible.
-        # AttributeError matters too: ``{a.b}`` in a translation is a plain typo, and it
-        # would otherwise escape this function and contradict the promise above.
-        return template
+    return translate_values(key, language, kwargs)
 
 
 def _find_template(key: str, language: str) -> Optional[str]:
@@ -254,9 +236,15 @@ def translate_values(key: str, language: str, values: Dict[str, Any]) -> str:
     template = _find_template(key, language)
     if template is None:
         return key
+    if not values:
+        return template
     try:
         return template.format(**values)
     except (KeyError, IndexError, ValueError, AttributeError, TypeError):
+        # A translation that lost or misspelled a placeholder is a bug in that file, not
+        # a reason to fail the caller: show it as written so the mistake is visible.
+        # AttributeError matters too: ``{a.b}`` in a translation is a plain typo, and it
+        # would otherwise escape this function and contradict the promise above.
         return template
 
 
@@ -287,6 +275,7 @@ def resolve(
     mcdr_language: Any = None,
     available: Optional[Sequence[str]] = None,
     notes: Optional[Dict[str, str]] = None,
+    on_error: Optional[Callable[[str, str], None]] = None,
 ) -> Choice:
     """Work out which language to speak (matching rules: docs/DEVELOPMENT.md).
 
@@ -294,9 +283,12 @@ def resolve(
     :param mcdr_language: MCDR's own language, used when ``setting`` is ``auto``.
     :param available: override the shipped language list (only the tests do this).
     :param notes: optional bucket that collects probe failures (see ``_list_lang_files``).
+    :param on_error: optional callback invoked as ``on_error(api, detail)`` on probe failure.
     """
     languages = (
-        list(available) if available is not None else available_languages(notes)
+        list(available)
+        if available is not None
+        else available_languages(notes, on_error=on_error)
     )
     wanted = normalize(setting)
 

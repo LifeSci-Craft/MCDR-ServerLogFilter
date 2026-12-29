@@ -31,6 +31,8 @@ PACK = "pack.py"
 
 WARN_BLOCK = """    if (
         _config is None
+        or _log_filter is None
+        or _state is None
         or not _config.warn_about_stale_rules
         or _config.stale_rule_threshold <= 0
     ):
@@ -39,10 +41,9 @@ WARN_BLOCK = """    if (
     # 规则元组与计数快照都取好再进 ``_state`` 的锁（SLF-A-01）：_collect_stale 的判据
     # 里有「本轮命中数」，而计数由 MCDR 主线程在 filter_server_info 里写，本函数却跑在
     # task executor 线程（plugin_manager.dispatch_event 的默认策略 always_new_task）——
-    # 裸读 rule.count 可能刚好读到写入前的那一刻。counted_hits() 走过滤器自己的锁，
-    # 与状态页是同一条口径。
-    rules = list(_log_filter.rules)
-    counts = _log_filter.counted_hits(rules)
+    # 裸读 rule.count 可能刚好读到写入前的那一刻。snapshot() 走过滤器自己的锁，
+    # 与状态页、停服结算保持同一条口径。
+    rules, counts, _ = _log_filter.snapshot()
     with _state_mutex():
         stale = _collect_stale(_state, rules, counts, _config.stale_rule_threshold)
     if stale:
@@ -76,15 +77,15 @@ def break_carry_over(src):
 
 def drop_session_flag_carry_over(src):
     return src.replace(
-        '    if getattr(prev_module, "_session_reached_startup", False):\n'
-        "        _session_reached_startup = True\n",
-        "    # mutation: running-session flag not carried over\n",
+        '        if getattr(prev_module, "_session_reached_startup", False):\n'
+        "            _session_reached_startup = True\n",
+        "        # mutation: running-session flag not carried over\n",
     )
 
 def disable_probe(src):
     return src.replace(
-        "        validate=_config.validate_patterns,",
-        "        validate=False,  # mutation",
+        "            validate=config.validate_patterns,",
+        "            validate=False,  # mutation",
     )
 
 def warn_before_startup(src):
@@ -129,7 +130,7 @@ def inject_a_key_into_the_config(src):
 
 
 QUARANTINE_CALL = (
-    "    _config_was_reset = _quarantine_broken_config(server, CONFIG_FILE_NAME, data) is not None\n"
+    "    was_reset = _quarantine_broken_config(server, CONFIG_FILE_NAME, data) is not None\n"
 )
 
 DOC_SUFFIX_GUARD = "        if entry.zero_streak > threshold:\n"
@@ -137,7 +138,7 @@ DOC_SUFFIX_GUARD = "        if entry.zero_streak > threshold:\n"
 def drop_quarantine_call(src):
     """不再检查配置文件 —— 坏文件会被 MCDR 直接覆盖，用户的规则就此消失。"""
     return src.replace(
-        QUARANTINE_CALL, "    _config_was_reset = False  # mutation: no quarantine\n"
+        QUARANTINE_CALL, "    was_reset = False  # mutation: no quarantine\n"
     )
 
 def drop_backup_move(src):
@@ -171,15 +172,15 @@ def silence_reset_announcement(src):
 
 
 PRUNE_ON_LOAD = (
-    "    _announce_pruned(server, _prune_state(server, _state, _config.patterns))\n"
+    "        _announce_pruned(server, _prune_state(server, _state, _config.patterns))\n"
 )
-PRUNE_RELOAD_STEP = "        pruned = _prune_state(server, _state, configured)\n"
+PRUNE_RELOAD_STEP = "            pruned = _prune_state(server, _state, configured)\n"
 PRUNE_CALL = "    removed = _forget_orphans(state, patterns)\n"
 RESET_GUARD = "    if _config_was_reset:\n"
 
 def drop_prune_on_load(src):
     """重载插件时不再清理已删除规则的统计（回到「要等一次完整开服周期」）。"""
-    return src.replace(PRUNE_ON_LOAD, "    pass  # mutation: no prune on load\n")
+    return src.replace(PRUNE_ON_LOAD, "        pass  # mutation: no prune on load\n")
 
 def drop_prune_on_reload_command(src):
     """!!logfilter reload 不再清理已删除规则的统计。
@@ -214,7 +215,7 @@ MCDR_LOOKUP = "            _mcdr_language(server),\n"
 NOTE_GUARD = "    if choice.note_key is not None and warn:\n"
 CATALOG_GUARD = "    if problem is not None and warn:\n"
 QUARANTINE_LANGUAGE = (
-    "        setting = _raw_str_option(raw, LANGUAGE_OPTION) or i18n.AUTO\n"
+    "            setting = _raw_str_option(raw, LANGUAGE_OPTION) or i18n.AUTO\n"
 )
 LOADER_READ = (
     "    try:\n"
@@ -270,7 +271,7 @@ def silence_the_language_probe_failures(src):
 def ignore_the_language_in_a_broken_config(src):
     """写坏的配置里写的语言不再被读到 —— 播报会莫名其妙换一种语言。"""
     return src.replace(
-        QUARANTINE_LANGUAGE, "        setting = i18n.AUTO  # mutation: ignore the file\n"
+        QUARANTINE_LANGUAGE, "            setting = i18n.AUTO  # mutation: ignore the file\n"
     )
 
 
@@ -318,7 +319,8 @@ def drop_the_test_prefix_strip(src):
     """
     return src.replace(
         "    if isinstance(source, str):\n"
-        "        if not _LOG_LINE_PREFIX.match(source):\n"
+        "        prefix = _LOG_LINE_PREFIX.match(source)\n"
+        "        if prefix is None:\n"
         "            return source\n",
         "    if isinstance(source, str):\n"
         "        if True:  # mutation: no prefix strip\n"
@@ -345,8 +347,8 @@ def narrow_the_format_catch(src):
 def bare_command_shows_status_again(src):
     """裸命令又回到状态页 —— 「命令打错了」和「我要看状态」再次得到同一个回应。"""
     return src.replace(
-        "        .runs(_show_help)\n",
-        "        .runs(_show_status)  # mutation\n",
+        "            .runs(_show_help)\n",
+        "            .runs(_show_status)  # mutation\n",
     )
 
 
@@ -377,8 +379,8 @@ def drop_the_click_events(src):
 def drop_the_permission_denial_explanation(src):
     """权限被拒时又只剩默认的「权限不足」——玩家会以为「我明明是 OP 啊」。"""
     return src.replace(
-        "        .requires(_admin_only, _admin_denied_message)\n",
-        "        .requires(_admin_only)  # mutation\n",
+        "            .requires(_admin_only, _admin_denied_message)\n",
+        "            .requires(_admin_only)  # mutation\n",
     )
 
 
@@ -467,14 +469,17 @@ def count_only_the_first_matching_rule(src):
     改回去，测试不会变红。
     """
     return src.replace(
-        "        hit: List[Rule] = []\n"
-        "        for rule in self._rules:\n"
-        "            if rule.regex.search(content):\n"
-        "                hit.append(rule)\n",
-        "        hit: List[Rule] = []\n"
-        "        for rule in self._rules:\n"
-        "            if rule.regex.search(content):\n"
-        "                hit.append(rule)\n"
+        "        for literal, rule in literals:\n"
+        "            if literal in content:\n"
+        "                if first_hit is None:\n"
+        "                    first_hit = rule\n"
+        "                elif more_hits is None:\n"
+        "                    more_hits = [first_hit, rule]\n"
+        "                else:\n"
+        "                    more_hits.append(rule)\n",
+        "        for literal, rule in literals:\n"
+        "            if literal in content:\n"
+        "                first_hit = rule\n"
         "                break  # mutation: only the first rule is counted\n",
     )
 
@@ -490,10 +495,12 @@ def stale_criterion_drops_the_session_count(src):
 def drop_the_type_level_quarantine(src):
     """SLF-04：类型写坏的配置不再被检疫（会被 MCDR 的 REGEN 静默覆盖）。"""
     return src.replace(
-        "                reason = _type_error_reason(parsed, say)\n"
-        "                if reason is None:\n"
-        "                    return None          # 四种「写坏」都不成立，交给 MCDR\n",
-        "                return None  # mutation: no type-level quarantine\n",
+        "    try:\n"
+        "        target_class.deserialize(parsed)\n"
+        "    except Exception as error:  # noqa: BLE001 - 类型/取值任何不符都走同一条路\n"
+        "        detail = _format_error(error)\n"
+        '        return lambda say, _detail=detail: say("broken.bad_types", error=_detail)\n',
+        "    # mutation: no type-level quarantine\n",
     )
 
 
@@ -529,7 +536,12 @@ def drop_the_reload_try(src):
 def report_only_the_first_matching_rule(src):
     """`test` 又只报第一条命中规则。"""
     return src.replace(
-        "        return [rule for rule in self._rules if rule.regex.search(content)]\n",
+        "        _, _, ordered = self._matchers\n"
+        "        return [\n"
+        "            rule\n"
+        "            for is_literal, matcher, rule in ordered\n"
+        "            if ((matcher in content) if is_literal else (matcher(content) is not None))\n"
+        "        ]\n",
         "        first = self.match(content)\n"
         "        return [first] if first else []  # mutation\n",
     )
@@ -546,7 +558,7 @@ def drop_the_catch_all_guard(src):
 def stop_deduplicating_rules(src):
     """不再去重 —— 同一条规则写两次又会互相污染统计。"""
     return src.replace(
-        "            _duplicate_patterns.append(pattern)\n"
+        "            duplicate.append(pattern)\n"
         "            continue\n",
         "            pass  # mutation\n",
     )
@@ -585,8 +597,19 @@ def count_hits_instead_of_lines(src):
     一行被两条重叠规则命中时它会加 2，而状态页与关服汇报把它当「已隐去的行数」印出来。
     """
     return src.replace(
-        "                if count_line:\n                    self._total += 1\n",
-        "                if count_line:\n                    self._total += len(hit)  # mutation\n",
+        "            if more_hits is None:\n"
+        "                first_hit.count += 1\n"
+        "            else:\n"
+        "                for rule in more_hits:\n"
+        "                    rule.count += 1\n"
+        "            self._total += 1\n",
+        "            if more_hits is None:\n"
+        "                first_hit.count += 1\n"
+        "                self._total += 1\n"
+        "            else:\n"
+        "                for rule in more_hits:\n"
+        "                    rule.count += 1\n"
+        "                self._total += len(more_hits)  # mutation\n",
     )
 
 
@@ -597,8 +620,11 @@ def count_console_input_too(src):
     管理员敲的那一行并没有被隐去。
     """
     return src.replace(
-        "        if not self.count_matches(content, count_line=not info.is_from_console):\n",
-        "        if not self.count_matches(content):  # mutation: console input counted\n",
+        "        if info.is_from_console:\n"
+        "            info.action_flag &= self._hide_mask\n"
+        "            return\n",
+        "        if False:  # mutation: console input counted\n"
+        "            return\n",
     )
 
 
@@ -609,8 +635,12 @@ def let_a_blank_body_return_early(src):
     catch-all 告警、``!!lf test`` 一边回答「会被隐去」。
     """
     return src.replace(
-        "        if content is None:\n            return\n",
-        "        if not content:\n            return  # mutation: blank body skipped\n",
+        "        if content is None:\n"
+        "            content = getattr(info, \"raw_content\", None)\n"
+        "            if content is None:\n"
+        "                return\n",
+        "        if not content:\n"
+        "            return  # mutation: blank body skipped\n",
     )
 
 
